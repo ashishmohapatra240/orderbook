@@ -1,204 +1,312 @@
-use actix_web::{App, HttpServer, Responder, web};
+use actix_web::{App, HttpResponse, HttpServer, Responder, web};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-static TICKER: &str = "SOL";
-static USD: &str = "USD";
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Balances {
-    map: HashMap<String, f64>,
-}
+static TICKER: &str = "GOOGLE";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct User {
-    user_id: String,
-    balances: Balances,
+    id: String,
+    balances: HashMap<String, f64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Order {
     user_id: String,
-    price: f64,
-    quantity: i64,
-}
-
-#[derive(Clone)]
-struct AppState {
-    users: Arc<Mutex<Vec<User>>>,
-    bids: Arc<Mutex<Vec<Order>>>,
-    asks: Arc<Mutex<Vec<Order>>>,
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
-enum Side {
-    Bid,
-    Ask,
+    price_cents: i64,
+    qty: i64,
 }
 
 #[derive(Deserialize)]
 struct OrderReq {
-    side: Side,
+    side: String,
     price: f64,
     quantity: i64,
-    user_id: String,
+    userId: String,
 }
 
 #[derive(Serialize)]
-struct OrderRes {
-    filled_quantity: i64,
-}
-
-#[derive(Serialize)]
-struct BalanceRes {
-    balances: HashMap<String, f64>,
+struct OrderResp {
+    filledQuantity: i64,
 }
 
 #[derive(Serialize)]
 struct DepthLevel {
-    side: Side,
+    #[serde(rename = "type")]
+    side_type: String,
+    price: f64,
     quantity: i64,
 }
 
-struct DepthRes {
-    depth: HashMap<String, DepthLevel>,
+#[derive(Serialize)]
+struct DepthResp {
+    bids: Vec<DepthLevel>,
+    asks: Vec<DepthLevel>,
 }
 
-fn flip_balance(users: &mut [User], user_id1: &str, user_id2: &str, quantity: i64, price: f64) {
-    if user_id1 == user_id2 {
-        return;
-    }
+type PriceLevel = VecDeque<Order>;
+type BookSide = BTreeMap<i64, PriceLevel>;
 
-    let (mut u1_opt, mut u2_opt) = (None, None);
-    for u in users.iter_mut() {
-        if u.user_id == user_id1 {
-            u1_opt = Some(u);
-        } else if u.user_id == user_id2 {
-            u2_opt = Some(u);
-        }
-        if u1_opt.is_some() && u2_opt.is_some() {
-            break;
-        }
-    }
-
-    let (Some(u1), Some(u2)) = (u1_opt, u2_opt) else {
-        return;
-    };
-
-    u1.balances.map.entry(TICKER.to_string()).or_insert(0.0);
-    u1.balances.map.entry(TICKER.to_string()).or_insert(0.0);
-    u2.balances.map.entry(USD.to_string()).or_insert(0.0);
-    u2.balances.map.entry(USD.to_string()).or_insert(0.0);
-
-    *u1.balances.map.get_mut(TICKER).unwrap() -= quantity as f64;
-    *u2.balances.map.get_mut(TICKER).unwrap() += quantity as f64;
-
-    *u1.balances.map.get_mut(USD).unwrap() += (quantity as f64) * price;
-    *u2.balances.map.get_mut(USD).unwrap() -= (quantity as f64) * price;
+#[derive(Clone)]
+struct AppState {
+    users: Arc<Mutex<HashMap<String, User>>>,
+    bids: Arc<Mutex<BookSide>>,
+    asks: Arc<Mutex<BookSide>>,
 }
 
-fn fill_orders(
-    side: Side,
-    price: f64,
-    mut quantity: i64,
-    user_id: String,
-    users: &mut [User],
-    bids: &mut Vec<Order>,
-    asks: &mut Vec<Order>,
+fn dollars_to_cents(p: f64) -> i64 {
+    (p * 100.0).round() as i64
+}
+
+fn cents_to_dollars(c: i64) -> f64 {
+    (c as f64) / 100.0
+}
+
+fn ensure_user(users: &mut HashMap<String, User>, id: &str) {
+    users.entry(id.to_string()).or_insert_with(|| User {
+        id: id.to_string(),
+        balances: HashMap::from([("USD".to_string(), 0.0), (TICKER.to_string(), 0.0)]),
+    });
+}
+
+fn settle_trade(
+    users: &mut HashMap<String, User>,
+    seller: &str,
+    buyer: &str,
+    qty: i64,
+    price_cents: i64,
+) {
+    ensure_user(users, seller);
+    ensure_user(users, buyer);
+
+    let usd = cents_to_dollars(price_cents) * (qty as f64);
+
+    if let Some(u) = users.get_mut(seller) {
+        *u.balances.entry(TICKER.to_string()).or_insert(0.0) -= qty as f64;
+        *u.balances.entry("USD".to_string()).or_insert(0.0) += usd;
+    }
+    if let Some(u) = users.get_mut(buyer) {
+        *u.balances.entry(TICKER.to_string()).or_insert(0.0) += qty as f64;
+        *u.balances.entry("USD".to_string()).or_insert(0.0) -= usd;
+    }
+}
+
+fn match_order(
+    side: &str,
+    mut incoming_qty: i64,
+    incoming_user: &str,
+    incoming_price_cents: i64,
+    users: &mut HashMap<String, User>,
+    bids: &mut BookSide,
+    asks: &mut BookSide,
 ) -> i64 {
-    let mut remaining_qty = quantity;
-
-    if side == Side::Bid {
-        let mut i = (asks.len() as isize) - 1;
-        while i >= 0 && quantity > 0 {
-            let idx = i as usize;
-            let ask_price = asks[idx].price;
-
-            if ask_price > price {
-                i -= 1;
-                continue;
+    if side == "bid" {
+        while incoming_qty > 0 {
+            let best_ask_price = match asks.keys().next().cloned() {
+                Some(p) => p,
+                None => break,
+            };
+            if best_ask_price > incoming_price_cents {
+                break;
             }
+            let level = asks.get_mut(&best_ask_price).unwrap();
+            while incoming_qty > 0 {
+                if let Some(mut top) = level.front_mut() {
+                    let tradable = top.qty.min(incoming_qty);
+                    top.qty -= tradable;
+                    incoming_qty -= tradable;
 
-            if asks[idx].quantity > remaining_qty {
-                asks[idx].quantity -= remaining_qty;
-                flip_balance(
-                    users,
-                    &asks[idx].user_id,
-                    &user_id,
-                    remaining_qty,
-                    asks[idx].price,
-                );
-                return 0;
-            } else {
-                let fill_qty = asks[idx].quantity;
-                remaining_qty = asks[idx].quantity;
-                remaining_qty -= fill_qty;
+                    let seller = top.user_id.clone();
+                    let buyer = incoming_user.to_string();
+                    settle_trade(users, &seller, &buyer, tradable, best_ask_price);
 
-                let trade_price = asks[idx].price;
-                let seller = asks[idx].user_id.clone();
+                    if top.qty == 0 {
+                        level.pop_front();
+                    }
 
-                asks.pop();
-
-                flip_balance(users, &seller, &user_id, fill_qty, trade_price);
-
-                if remaining_qty == 0 {
-                    return 0;
+                    if level.is_empty() {
+                        asks.remove(&best_ask_price);
+                        break;
+                    }
+                } else {
+                    asks.remove(&best_ask_price);
+                    break;
                 }
-
-                i -= 1;
             }
         }
     } else {
-        let mut i = bids.len() - 1;
-        while i > 0 {
-            let idx = i;
-            if bids[idx].price < price {
-                i -= 1;
-                continue;
+        while incoming_qty > 0 {
+            let best_bid_price = match bids.keys().next_back().cloned() {
+                Some(p) => p,
+                None => break,
+            };
+            if best_bid_price < incoming_price_cents {
+                break;
             }
+            let level = bids.get_mut(&best_bid_price).unwrap();
+            while incoming_qty > 0 {
+                if let Some(mut top) = level.front_mut() {
+                    let tradable = top.qty.min(incoming_qty);
+                    top.qty -= tradable;
+                    incoming_qty -= tradable;
 
-            if bids[idx].quantity > remaining_qty {
-                bids[idx].quantity -= remaining_qty;
+                    let seller = incoming_user.to_string();
+                    let buyer = top.user_id.clone();
+                    settle_trade(users, &seller, &buyer, tradable, best_bid_price);
 
-                flip_balance(users, &user_id, &bids[idx].user_id, remaining_qty, price);
-                return 0;
-            } else {
-                let fill_qty = bids[idx].quantity;
-                remaining_qty -= fill_qty;
-                let buyer = bids[idx].user_id.clone();
+                    if top.qty == 0 {
+                        level.pop_front();
+                    }
 
-                bids.pop();
-
-                flip_balance(users, &user_id, &buyer, fill_qty, price);
-
-                if remaining_qty == 0 {
-                    return 0;
+                    if level.is_empty() {
+                        bids.remove(&best_bid_price);
+                        break;
+                    }
+                } else {
+                    bids.remove(&best_bid_price);
+                    break;
                 }
-                i -= 1;
             }
         }
     }
-    remaining_qty
+
+    incoming_qty
+}
+
+fn add_to_book(side: &str, order: Order, bids: &mut BookSide, asks: &mut BookSide) {
+    let target = if side == "bid" { bids } else { asks };
+
+    let level = target
+        .entry(order.price_cents)
+        .or_insert_with(VecDeque::new);
+    level.push_back(order);
+}
+
+async fn limit_order(data: web::Data<AppState>, req: web::Json<OrderReq>) -> impl Responder {
+    let side = req.side.to_lowercase();
+    if side != "bid" && side != "ask" {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "side must be 'bid' or 'ask'"
+        }));
+    }
+
+    let price_cents = dollars_to_cents(req.price);
+    let mut users = data.users.lock().unwrap();
+    let mut bids = data.bids.lock().unwrap();
+    let mut asks = data.asks.lock().unwrap();
+
+    ensure_user(&mut users, &req.userId);
+
+    let remaining = match_order(
+        &side,
+        req.quantity,
+        &req.userId,
+        price_cents,
+        &mut users,
+        &mut bids,
+        &mut asks,
+    );
+
+    if remaining > 0 {
+        add_to_book(
+            &side,
+            Order {
+                user_id: req.userId.clone(),
+                price_cents,
+                qty: remaining,
+            },
+            &mut bids,
+            &mut asks,
+        );
+    }
+
+    HttpResponse::Ok().json(OrderResp {
+        filledQuantity: req.quantity - remaining,
+    })
+}
+
+async fn get_depth(data: web::Data<AppState>) -> impl Responder {
+    let bids = data.bids.lock().unwrap();
+    let asks = data.asks.lock().unwrap();
+
+    let mut bid_levels = Vec::new();
+    let mut ask_levels = Vec::new();
+
+    for (price, level) in bids.iter().rev() {
+        let total_qty: i64 = level.iter().map(|o| o.qty).sum();
+        if total_qty > 0 {
+            bid_levels.push(DepthLevel {
+                side_type: "bid".to_string(),
+                price: cents_to_dollars(*price),
+                quantity: total_qty,
+            });
+        }
+    }
+
+    for (price, level) in asks.iter() {
+        let total_qty: i64 = level.iter().map(|o| o.qty).sum();
+        if total_qty > 0 {
+            ask_levels.push(DepthLevel {
+                side_type: "ask".to_string(),
+                price: cents_to_dollars(*price),
+                quantity: total_qty,
+            });
+        }
+    }
+
+    HttpResponse::Ok().json(DepthResp {
+        bids: bid_levels,
+        asks: ask_levels,
+    })
+}
+
+async fn get_balance(path: web::Path<String>, data: web::Data<AppState>) -> impl Responder {
+    let user_id = path.into_inner();
+    let users = data.users.lock().unwrap();
+
+    if let Some(u) = users.get(&user_id) {
+        return HttpResponse::Ok().json(&u.balances);
+    }
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "USD": 0.0,
+        TICKER: 0.0
+    }))
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // let state = AppState {
-    //     users: Mutex::new(USERS.clone()),
-    //     bids: Mutex::new(Vec::new()),
-    //     asks: Mutex::new(Vec::new()),
-    // };
+    let mut users = HashMap::new();
+    users.insert(
+        "1".to_string(),
+        User {
+            id: "1".to_string(),
+            balances: HashMap::from([(TICKER.to_string(), 10.0), ("USD".to_string(), 50_000.0)]),
+        },
+    );
 
-    println!("srever started on http://127.0.0.1:3000");
+    users.insert(
+        "2".to_string(),
+        User {
+            id: "2".to_string(),
+            balances: HashMap::from([(TICKER.to_string(), 10.0), ("USD".to_string(), 50_000.0)]),
+        },
+    );
 
+    let state = AppState {
+        users: Arc::new(Mutex::new(users)),
+        bids: Arc::new(Mutex::new(BTreeMap::new())),
+        asks: Arc::new(Mutex::new(BTreeMap::new())),
+    };
+
+    println!("server running on http://127.0.0.1:3000");
     HttpServer::new(move || {
         App::new()
-            // .app_data(web::Data::new(state.clone()))
-            // .route("/order", web::post().to(post_order))
-            // .route("/depth", web::get().to(get_depth))
-            // .route("/balance/{userId}", web::get().to(get_balance))
-            // .route("/quote", web::get().to(get_quote))
+            .app_data(web::Data::new(state.clone()))
+            .route("/order", web::post().to(limit_order))
+            .route("/depth", web::get().to(get_depth))
+            .route("/balance/{userId}", web::get().to(get_balance))
     })
     .bind(("127.0.0.1", 3000))?
     .run()
